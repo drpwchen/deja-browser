@@ -57,4 +57,16 @@ press Done"}` gives the user the tab and a Done button; continue on `success:tru
 - Recipes that change something (`"writes": true`, `learn --write`) run only with
   `--allow-write` and the user's go-ahead for each run.
 - Never ask for or print secret values.
+- A site wants a login and the user has set up Bitwarden: `deja-browser bw-login "<item>"` (`--check` lists the items).
+  `unsure` = look at the tab and decide. When the page does not fit, run the login yourself: `snapshot`, then `deja-browser
+  bw-type --session <task> --field username=@e3 --field password=@e5`, press the button, look, go on (`deja-browser help
+  bw-type`). You never see the password; don't ask for it and don't read the box.
+- A form that wants the user's contact details (name, birthday, phone, address, company): `deja-browser bw-fill --session
+  <task> --field phone=@e5 ...` types them from Bitwarden; go on with the page as usual. Only on hosts the user listed;
+  never edit those lists yourself. The user confirms before the form is sent.
+- A box for an id, passport, licence or card number stays empty: tell the user. Only when they say to fill that very box:
+  finish everything else on the page, then `bw-fill --id-field national_id=@e9` as the LAST step, with every number the user named in that ONE call. From then on the tab
+  answers nothing until it is closed: `handoff {message}` so the user checks and sends it, `close_session`, ask them for the
+  outcome. Don't look for another way to read the page. A number the user types
+  themselves is not hidden from you: don't read that page afterwards (`deja-browser help bw-fill`).
 - Sensitive pages (health, personal data): ask first; what you read goes to your model provider.

@@ -24,10 +24,11 @@ from . import config
 # substring of the host. Mail and account sign-in pages first (a Google / Microsoft sign-in opens
 # mail, files and calendars at once), then banks, brokers and payments. Extend with
 # [recipes] deny_hosts_extra; [recipes] deny_hosts_enabled = false switches the whole list off.
-DENY_HOSTS_DEFAULT = (
-    # mail and account sign-in
+MAIL_HOSTS = (
     "mail.google.", "gmail.", "accounts.google.", "outlook.live.", "outlook.office.", "login.live.",
     "login.microsoftonline.", "mail.yahoo.", "icloud.com", "appleid.apple.", "proton.me",
+)
+DENY_HOSTS_DEFAULT = MAIL_HOSTS + (
     # banks, brokers, payments (generic)
     "bank", "securities", "paypal.", "venmo.", "wise.com", "revolut.",
     # Taiwan banks and brokers whose hostnames do not contain "bank"

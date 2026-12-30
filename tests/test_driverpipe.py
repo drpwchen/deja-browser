@@ -4,6 +4,7 @@ A Python script stands in for the node driver; no browser."""
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import textwrap
 import time
@@ -137,3 +138,49 @@ def test_real_driver_modules_have_the_expected_layout():
     exe = base.compute_driver_executable()
     assert isinstance(exe, tuple) and len(exe) == 2
     json.dumps([str(x) for x in exe])
+
+
+DEAD_DRIVER = textwrap.dedent("""
+    import socket, sys, threading, time
+    from importlib import import_module
+    sync_playwright = import_module(sys.argv[3] + ".sync_api").sync_playwright
+    from deja_browser import driverpipe as D
+    mode, D.ENABLED = sys.argv[1], sys.argv[2] == "drained"
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(5)      # accepts, never answers: connect waits
+    cm = sync_playwright()
+    assert D.install(cm)
+    pw = cm.start()
+    D.hold(pw)
+    assert D._transport(pw) is not None and D._transport(cm) is D._transport(pw)      # else hold, dead, kill and watchdog do nothing
+    assert not D.dead(pw)
+    url = "http://127.0.0.1:%d" % s.getsockname()[1]
+    if mode == "killed":
+        threading.Timer(0.5, D.kill, [pw]).start()
+    if mode == "shutdown":                                          # atexit: Python refuses new threads
+        def no_threads(self):
+            raise RuntimeError("can't create new thread at interpreter shutdown")
+        threading.Timer.start = no_threads
+    for i in range(4):
+        try:
+            with D.watchdog(pw, 60 if mode == "killed" else 0.5) as fired:
+                pw.chromium.connect_over_cdp(url, timeout=50000)
+        except Exception as ex:
+            print("error", "closed" in str(ex), bool(fired), flush=True)
+        assert D.dead(pw)
+        time.sleep(0.2)                                             # longer than the loop's last turns
+    pw.stop()
+    print("stopped", flush=True)
+""")
+
+
+@pytest.mark.parametrize("transport", ["drained", "stock"])
+@pytest.mark.parametrize("mode", ["killed", "watchdog", "shutdown"])
+@pytest.mark.parametrize("package", ["playwright", "patchright"])
+def test_every_call_after_the_driver_died_fails_at_once(package, mode, transport):
+    """Real playwright driver, no browser. Before the fix the third call spun forever (hence a child process)."""
+    pytest.importorskip(package)
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(driverpipe.__file__)))
+    r = subprocess.run([sys.executable, "-c", DEAD_DRIVER, mode, transport, package], env=env, capture_output=True,
+                       text=True, timeout=45)
+    first = f"error True {mode != 'killed'}"
+    assert r.stdout.split("\n")[:5] == [first] + ["error True False"] * 3 + ["stopped"], r.stderr[-2000:]

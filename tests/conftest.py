@@ -37,6 +37,11 @@ os.environ["DEJA_BROWSER_CONFIG"] = _CFG
 os.environ["DEJA_BROWSER_HOME"] = os.path.join(_TMP, "data")
 os.environ["DEJA_BROWSER_DAEMON"] = "0"   # main() must never spawn a detached daemon (it could start a browser)
 
+# a child process of a test is not covered by the Popen guard below: whatever it starts ends with this run
+from deja_browser import owned  # noqa: E402
+
+owned.own_browsers(_TMP)
+
 # ---------- no real browser from a unit test ----------
 
 LAUNCHES = []

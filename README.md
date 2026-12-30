@@ -172,7 +172,9 @@ Cloudflare), and the Claude in Chrome figures come from the 0.3.0 round.
   click. Local solvers (reCAPTCHA audio via `faster-whisper`, text CAPTCHAs via `ddddocr` — also
   the `captcha_text` action for login forms) run only
   if you install those extras; the hCaptcha solver only if you enable it. Otherwise it notifies you.
-  `deja-browser gate <url>` opens a URL, clears any challenge and reports.
+  `deja-browser gate <url>` opens a URL, clears any challenge and reports. With `--driver nodriver` it
+  tries a Cloudflare / Turnstile page through [nodriver](https://github.com/ultrafunkamsterdam/nodriver)
+  instead of Playwright (AGPL-3.0, not bundled: `pip install nodriver`).
 - **Guard rails.** `navigate` and recipes refuse mail, account sign-in, banking, brokerage and
   payment hosts (built-in list, extendable, on by default; `[recipes] deny_hosts_enabled = false`
   switches it off); recipes also refuse ticketing / rail-booking hosts by default. These stop
@@ -234,7 +236,21 @@ Password managers: do not install their extension in the agent profile — while
 fill any saved password for whatever is driving the page. To let the agent log in to a few
 low-risk sites by itself, give it a dedicated vault through the password manager's CLI
 (`[secrets] backend = "command"`, see `config.example.toml`). 1Password service accounts can be
-limited to one vault; an unlocked Bitwarden CLI can read the whole vault.
+limited to one vault; an unlocked Bitwarden CLI can read the whole vault. For Bitwarden, prefer
+`deja-browser bw-login` with a separate account that sees one shared folder (`deja-browser help bw-login`);
+`bw-save` stores a new account's password there (`deja-browser help bw-save`), `bw-rotate` replaces one
+(`deja-browser help bw-rotate`). Sites change, so the agent can also run the login itself: with `bw-type` it looks at the
+page, names the boxes (`--field username=@e3 --field password=@e5`), presses the button and judges the result, while the
+value is typed for it, only on the item's own site, and never shown to it (`deja-browser help bw-type`). `bw-type` can
+also take the login from your own vault through Bitwarden's [Agent Access](https://github.com/bitwarden/agent-access)
+CLI, where you approve each request; no second account needed. `bw-fill` types your own contact details (name, phone, address, ...) from
+an identity item into a form, only on hosts you list (none by default). Document and card numbers are left out unless you
+say so; when one is typed, that tab is shut to the agent from before the first key until it is closed, and you check the
+form and send it (`deja-browser help bw-fill`; the limits are in [SECURITY.md](SECURITY.md)).
+
+**The Bitwarden commands (`bw-*`) are in testing.** They are off until you configure them. `bw-login`, `bw-type`, `bw-save` and
+`bw-rotate` have been used with a real Bitwarden account on a handful of sites. The Agent Access route was tried against
+Bitwarden's example vault only, `bw-fill` against a fake vault only. Start with an account you can afford to lose.
 
 No telemetry: `tests/egress/run.sh` runs every action and a full recipe cycle inside a network
 namespace with only loopback, once in-process and once through the background daemon (traced from

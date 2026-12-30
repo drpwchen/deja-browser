@@ -234,6 +234,8 @@ class Worker(threading.Thread):
             main = req.frame.parent_frame is None
             if (rt == "document" and not main and req.method == "GET") or not self._owns(page):
                 return
+            if B.unrecorded(self.session) or B._shut_locally(page) or B._shut_url(req.url):
+                return                                  # bw-save typed a password, bw-fill a document number: not kept
             resp = req.response()
             if resp is None:
                 return
@@ -256,7 +258,8 @@ class Worker(threading.Thread):
                     body = resp.body()
                 except Exception as ex:
                     item["body_error"] = (str(ex).splitlines() or [""])[0][:120]
-            self._rec().add_response(item, body)
+            if not (B.unrecorded(self.session) or B._shut_locally(page)):       # again: sealed while this was read
+                self._rec().add_response(item, body)
         except Exception:
             pass
 
@@ -355,6 +358,9 @@ class Worker(threading.Thread):
         if action == "close_session":
             if rep.get("ok"):
                 self.d.recordings.clear(self.session)
+            return
+        if B.unrecorded(self.session):
+            self.d.recordings.clear(self.session)
             return
         rec = self._rec()
         steps = R.expand(action, args, rep)
@@ -466,7 +472,7 @@ class Worker(threading.Thread):
             for k, (p, _) in list(self._watched.items()):
                 if k not in ours and (B._is_closed(p) or not self._owns(p)):
                     self._unwatch(p)
-            return next((p.url for t, p in pages if t == e.get("current")), None)
+            return next((p.url for t, p in pages if t == e.get("current") and not B._shut_locally(p)), None)
         except Exception:
             return None
 
@@ -559,6 +565,8 @@ class Daemon:
             return {"ok": False, "kind": "WbError", "error": "recording: args must be an object"}
         if args.get("clear"):
             return {"ok": True, "data": {"cleared": self.recordings.clear(session)}}
+        if B.unrecorded(session):               # also what was recorded before bw-save ran: half a visit
+            self.recordings.clear(session)
         rec = self.recordings.get(session, create=False)
         if rec is None:
             return {"ok": True, "data": {"version": R.VERSION, "session": session, "url": None,

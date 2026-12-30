@@ -249,7 +249,7 @@ class CliHelpTest(unittest.TestCase):
         self.assertEqual(cdp | set(clihelp.CDP_TOPICS), set(clihelp.CDP))
         for name in cdp | set(clihelp.CDP_TOPICS):   # named on the top page, so a model finds it
             self.assertRegex(clihelp.CDP_TOP, rf"\b{name}\b")
-        cmds = set(re.findall(r'cmd == "(\w+)"', inspect.getsource(recipe.main)))
+        cmds = set(re.findall(r'cmd == "([\w-]+)"', inspect.getsource(recipe.main)))
         self.assertEqual(cmds, set(clihelp.RECIPE_COMMANDS))
         self.assertEqual(cmds | set(clihelp.RECIPE_TOPICS), set(clihelp.RECIPE))
         for name in cmds | set(clihelp.RECIPE_TOPICS):

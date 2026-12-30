@@ -30,6 +30,9 @@ STEP_TIMEOUT=${STEP_TIMEOUT:-120}
 PORT=9333
 RUN=${WORK:-/tmp/deja-browser-egress}/run-$(date +%Y%m%d-%H%M%S)
 mkdir -p $RUN/site $RUN/profile
+# the browser below must not outlive this script, even when it is killed: the watcher reads a pipe that only
+# this shell holds and ends the browsers of this profile when the pipe closes
+coproc WATCH { exec "$PY" "$ROOT/src/deja_browser/owned.py" "$RUN/profile" >/dev/null 2>&1; }
 CHROME=${CHROME:-$(ls -d ~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome 2>/dev/null | head -1)}
 [ -x "$CHROME" ] || { echo "no Chromium: set CHROME or run: $PY -m playwright install chromium"; exit 2; }
 command -v strace >/dev/null || { echo "install strace"; exit 2; }

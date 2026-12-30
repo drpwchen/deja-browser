@@ -59,6 +59,21 @@ class OnScreenTest(unittest.TestCase):
         self.assertFalse(sr._on_screen({"x": 0, "y": 0, "width": 10, "height": 10}))
         self.assertFalse(sr._on_screen(None))
 
+    def test_widget_frame_hidden_by_itself_or_by_a_frame_around_it(self):
+        # what counts as hidden is JavaScript: bench/bitwarden/e2e_challenge.py runs it in a real browser
+        def frame(parent, shown, url="https://challenges.cloudflare.com/x"):
+            f = mock.Mock(url=url, parent_frame=parent)
+            f.frame_element().bounding_box.return_value = {"x": 5, "y": 5, "width": 300, "height": 65}
+            f.frame_element().evaluate.side_effect = shown if isinstance(shown, Exception) else [shown] * 9
+            return f
+        top = mock.Mock(url="https://a.example/", parent_frame=None)
+        for outer, inner, want in ((True, True, "turnstile"), (True, False, None), (False, True, None),
+                                   (True, RuntimeError("detached"), "turnstile")):     # can't tell: it counts
+            box = frame(top, outer, "https://b.example/")
+            page = mock.Mock(frames=[top, box, frame(box, inner)])
+            page.evaluate.side_effect = lambda js, *a: None if js == sr._JS_CHALLENGE else False
+            self.assertEqual(sr.challenge(page), want)
+
 
 class GuardTest(unittest.TestCase):
     def test_deny_hosts(self):

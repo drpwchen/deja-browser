@@ -15,15 +15,25 @@ as before; a thread never touches a Playwright object. A second thread writes to
 send() never blocks (as with asyncio's writer). Memory: what the driver says while the caller idles is
 buffered until its next call (a new tab with a page load is ~4 kB).
 
+A DEAD driver (killed, or node crashed on an uncaught error): stock Playwright reports it to the call that is
+waiting, then the transport's run() returns and the event loop stops for good. Every later sync call spins
+forever in `_sync` (`while not task.done(): dispatcher.switch()` on a finished greenlet), with no timeout:
+the timeouts live in the driver. So, once hold(pw) was called, our run() does not return when the driver dies
+but waits for stop(): the loop keeps turning and each later call fails at once with the same error. dead(pw)
+tells the caller to start a new driver, kill(pw) ends one, watchdog(pw, secs) kills one that takes too long
+(the call waiting on it then fails, by the same path).
+
 install(cm) swaps the PipeTransport the sync context manager builds for one subclass per driver package
 (playwright / patchright; the class lives in the context manager's module up to playwright 1.58 and in
 _impl/out_of_process.py from 1.65). Anything unexpected (another layout of the private module) leaves the stock
 transport in place. ENABLED (default: Windows only) is read at connect time.
 """
 import asyncio
+import contextlib
 import importlib
 import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -69,10 +79,99 @@ def install(cm):
         if base_mod is None or not all(hasattr(base_mod, n) for n in
                                        ("compute_driver_executable", "get_driver_env", "_get_stderr_fileno")):
             return False
-        cls = type("DrainedPipeTransport", (cur,), {"connect": _connect, "_base_mod": base_mod, "_stock": cur})
+        cls = type("DrainedPipeTransport", (cur,), {"connect": _connect, "run": _run, "request_stop": _request_stop,
+                                                     "_base_mod": base_mod, "_stock": cur,
+                                                     "_hold": False, "_stop_asked": None})
         _DRAINED[mod.__name__] = cls
         mod.PipeTransport = cls
         return True
+
+
+async def _run(self):
+    await self._stock.run(self)
+    if self._hold and not self._stopped:      # the driver died: keep the loop alive (module docstring)
+        self._stop_asked = asyncio.Event()
+        await self._stop_asked.wait()
+
+
+def _request_stop(self):
+    self._stock.request_stop(self)
+    if self._stop_asked is not None:
+        self._stop_asked.set()
+
+
+def _transport(x):
+    """Our transport behind a started Playwright object or its context manager; None when it is not ours."""
+    t = _client_transport(x)
+    if t is None:
+        try:
+            conn = getattr(x, "_connection", None) or x._impl_obj._connection
+            t = conn._transport
+        except AttributeError:
+            return None
+    return t if type(t) in _DRAINED.values() else None
+
+
+def _client_transport(x):
+    """The transport in the layout of playwright / patchright 1.66: the connection does not know it any more, the context
+    manager's client does. A started Playwright object leads to its context manager by its stop()."""
+    for cm in (x, getattr(getattr(x, "stop", None), "__self__", None)):
+        t = getattr(getattr(cm, "_client", None), "_transport", None)
+        if t is not None:
+            return t
+    return None
+
+
+def hold(pw):
+    """Call once the driver has started. Not before: start() relies on run() returning when it fails."""
+    t = _transport(pw)
+    if t is not None and _client_transport(pw) is None:     # 1.66 closes the connection itself, and only once run() returns
+        t._hold = True
+
+
+def dead(pw):
+    """Is the driver process gone? (False when that can't be told.)"""
+    t = _transport(pw)
+    if t is None:
+        return False
+    popen = getattr(getattr(t, "_proc", None), "_popen", None)
+    return t.on_error_future.done() or (popen is not None and popen.poll() is not None)
+
+
+def kill(x):
+    """Kill the driver process (ours: a child of this process). Any thread. -> True if it was running."""
+    t = _transport(x)
+    proc = getattr(t, "_proc", None)
+    if proc is None or dead(x):
+        return False
+    try:
+        popen = getattr(proc, "_popen", None)
+        if popen is not None:
+            popen.kill()
+        else:
+            os.kill(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))      # node answers SIGTERM only when it is not stuck
+        return True
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def watchdog(x, secs):
+    """Kill x's driver if the block takes longer than `secs`: the only bound that holds when the driver
+    itself is stuck, as its own timeouts then never fire. Yields a list, non-empty once it fired."""
+    fired = []
+    t = threading.Timer(secs, lambda: fired.append(kill(x)))
+    t.daemon = True
+    try:
+        t.start()
+    except RuntimeError:                      # interpreter shutdown (atexit): no new threads. The driver's
+        tr = _transport(x)                    # own loop turns while a sync call waits, so it can keep time
+        if tr is not None and not tr._loop.is_closed():
+            t = tr._loop.call_later(secs, lambda: fired.append(kill(x)))
+    try:
+        yield fired
+    finally:
+        t.cancel()
 
 
 async def _connect(self):
@@ -199,10 +298,7 @@ class DrainedProc:
 
     async def communicate(self):
         await self._exited
-        # PipeTransport.run() returns right after this, and in sync mode that stops the event loop. A call
-        # still waiting (asyncio.wait on on_error_future, set a moment ago by run()) needs a few more loop
-        # turns to see the error; without them it waits forever (`_sync` spins on a stopped loop: a driver
-        # that crashed hung its caller, bench/legacy/README.md). asyncio's own Process gets those turns
-        # while it waits for the exit notification.
+        # Without hold() (the driver died while starting) run() returns now and the loop stops: give a call
+        # that waits on on_error_future the few loop turns it needs to see the error.
         await asyncio.sleep(0.05)
         return None, None

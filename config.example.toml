@@ -65,6 +65,29 @@
 # python = "~/my_store.py:get_secret"     # backend = "python": function(name) -> str | None
 # set_hint = "keyring set deja-browser {name}"   # shown when a secret is missing
 
+[bitwarden]
+# shared_folder = "agent"                 # unset = off. `deja-browser bw-login "<item>"` logs in to a site
+#                                         # with an item from this one shared folder, using a separate
+#                                         # Bitwarden account that is assigned nothing else. An account
+#                                         # that is an owner / admin or sees more is refused. "View items"
+#                                         # is enough to log in; `bw-save` (new accounts) and `bw-rotate`
+#                                         # (another password) need "Edit items".
+# agent_access = true                     # `bw-type` may ask your own vault through Bitwarden's Agent Access CLI (`aac`,
+#                                         # early preview, you install it): you approve each request in `aac listen`.
+#                                         # Needs neither shared_folder nor a second account. A list = the command.
+# password_secret = "BW_AI_PASSWORD"      # secret NAMES of that account, read through [secrets]
+# clientid_secret = "BW_AI_CLIENTID"
+# clientsecret_secret = "BW_AI_CLIENTSECRET"
+# never_extra = ["example.org"]           # more hosts to refuse
+# accept_terms = true        # tick "I have read the privacy policy / agree to the terms" on login forms for you
+# allow_never = ["mail / account sign-in"]  # the only built-in category that can be lifted (your own mail /
+#                                          # Google / Microsoft account); banks, brokers, payments, health can't
+# fill_hosts = []            # exact hosts, e.g. ["apply.example.com"], where `bw-fill` may type your own details (name, phone,
+#                            # address, ...) from an identity item of the shared folder. Empty = nowhere.
+# fill_id_hosts = []         # the same for document and card numbers (national id, passport, licence, card); the host has
+#                            # to be in both lists
+# command = ["bw"]
+
 [notify]
 # ntfy = "https://ntfy.sh/your-private-topic"
 # command = ["notify-send", "{title}", "{message}"]   # {python} = current interpreter

@@ -30,7 +30,7 @@ wb() never does.
 import atexit, json, os, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 from pathlib import Path
 
-from . import config, driverpipe, guard
+from . import config, driverpipe, guard, sealed, tabprobe
 
 
 def _candidates():
@@ -344,8 +344,8 @@ def launch(timeout=20, url="about:blank"):
               "logged out.", file=sys.stderr)
     # detached: the browser must outlive the script that woke it
     flags = 0x00000008 | 0x00000200 if os.name == "nt" else 0
-    subprocess.Popen([EDGE, *launch_args(), url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=flags)
+    proc = subprocess.Popen([EDGE, *launch_args(), url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=flags)
     deadline = time.time() + timeout
     while time.time() < deadline:
         v = version()
@@ -360,6 +360,10 @@ def launch(timeout=20, url="about:blank"):
     _adopt_saved_port()
     if PORT != port and (v := version()):
         return v, False
+    # a browser that never answered is of no use to anyone: take it down. Only the process started here; one
+    # that already exited had handed over to a running browser, which stays
+    if proc.poll() is None:
+        _kill_tree(proc.pid)
     raise WbError(f"CDP endpoint {ENDPOINT} not up after {timeout}s")
 
 
@@ -406,6 +410,9 @@ def stop():
 
 _DRIVER = os.environ.get("EDGE_CDP_DRIVER", "playwright")   # process default; use_driver() on the main thread
 CONNECT_TIMEOUT_MS = 10000
+DRIVER_GRACE = 5.0          # s past that before a driver that does not answer at all is killed; also s to disconnect
+PROBE_TIMEOUT = 3.0         # s a tab gets to answer 1+1 when a connect failed
+CLOSE_WAIT = 6.0            # s close_session waits for its tabs to be gone
 _LAUNCH_LOCK = threading.Lock()
 
 
@@ -426,6 +433,7 @@ class _ThreadState(threading.local):
         self.recent = {}         # session -> last dialog records (the `dialog` action)
         self.pending = []        # dialog records whose handling failed
         self.adopted = []        # (session, record) popups adopted but not reported yet
+        self.typing = False      # bw-fill is typing on this thread: a dialog is answered at once, and not kept
         self.resolved = {}       # ref id -> selector / frame prefix it resolved to (daemon recording, learn)
 
 
@@ -479,16 +487,45 @@ def open_tabs(timeout=2):
         return []
 
 
-def _connect_timeout_error(secs):
-    tabs = open_tabs()
-    listing = "; ".join(f"{i} {u}" for i, u in tabs[:20]) or "(could not list them)"
-    return WbError(f"connecting to the browser at {ENDPOINT} timed out after {secs:g} s. A JavaScript dialog "
-                   f"(alert/confirm/prompt) may be open in one of these tabs: {listing}; close it or dismiss it "
-                   f"in the browser window (or close that tab: PUT {ENDPOINT}/json/close/<id>), then retry.")
+def _short_url(u):
+    """An address for an error message: no query / fragment (they can hold tokens), at most 120 chars."""
+    return (u or "").split("?", 1)[0].split("#", 1)[0][:120] or "(no address)"
+
+
+def _tab_owner(tid, m=None):
+    """The session that opened tab `tid` according to the session map, or None."""
+    for s, e in (_load() if m is None else m).items():
+        if isinstance(e, dict) and tid in (e.get("tabs") or []) and tid not in (e.get("borrowed") or []):
+            return s
+    return None
+
+
+def _stuck_report():
+    """Which tabs do not answer, who opened them and how to close them. Plain HTTP + one websocket per tab
+    (tabprobe.py), so it works while no driver can connect. Closes nothing."""
+    stuck = tabprobe.unresponsive(ENDPOINT, PROBE_TIMEOUT)
+    if stuck is None:
+        return f"The browser's tab list at {ENDPOINT}/json/list could not be read either."
+    if not stuck:
+        return "Every tab answers now, so it may have been a passing stall: retry."
+    m, st, lines = _load(), _seals(), []
+    for t in stuck[:20]:
+        # a frame or worker has an id of its own: while there is a sealed tab it can't be told whose it is
+        shut = _shut(st, t["id"], t["url"])
+        line = f"{t['type']} {t['id']} {'(' + NOT_SHOWN + ')' if shut else _short_url(t['url'])}"
+        if t["type"] == "page":
+            who = _tab_owner(t["id"], m)
+            line += (f" (opened by session {who!r}; close it: deja-cdp close_session '{{\"learn\":false}}' --session {who})"
+                     if who else f" (not opened by a known session; close it: curl {ENDPOINT}/json/close/{t['id']})")
+        lines.append(line)
+    return ("Not answering (crashed, stuck in a script, or a JavaScript dialog alert/confirm/prompt is open): "
+            + "; ".join(lines) + ". Nothing was closed: check that nobody needs the tab, close it, then retry.")
 
 
 def _connect():
     st = _tls
+    if st.pw is not None and driverpipe.dead(st.pw):   # the driver died: its objects can never work again
+        disconnect()
     if st.browser is not None and st.browser.is_connected():
         return st.browser
     if st.browser is not None:            # the browser went away (restart / crash): drop, then reconnect
@@ -497,16 +534,32 @@ def _connect():
         launch()
     # the node driver prints a DEP0169 url.parse() warning on every connect; it is noise
     os.environ.setdefault("NODE_NO_WARNINGS", "1")
+    secs = CONNECT_TIMEOUT_MS / 1000
     if st.pw is None:
         cm = _sync_playwright()()
         driverpipe.install(cm)            # an idle caller must not freeze its driver (driverpipe.py)
-        st.pw = cm.start()
+        with driverpipe.watchdog(cm, 3 * secs):
+            try:
+                st.pw = cm.start()
+            except Exception as ex:       # node died (or was killed by the watchdog) before it was ready
+                raise WbError(f"the browser driver ({current_driver()}) did not start: "
+                              f"{type(ex).__name__}: {(str(ex).splitlines() or [''])[0][:200]}") from None
+        driverpipe.hold(st.pw)            # from here on a dead driver is an error, not a hang
     try:
-        st.browser = st.pw.chromium.connect_over_cdp(ENDPOINT, timeout=CONNECT_TIMEOUT_MS)
+        with driverpipe.watchdog(st.pw, secs + DRIVER_GRACE) as fired:
+            st.browser = st.pw.chromium.connect_over_cdp(ENDPOINT, timeout=CONNECT_TIMEOUT_MS)
     except Exception as ex:
-        if type(ex).__name__ == "TimeoutError":
-            raise _connect_timeout_error(CONNECT_TIMEOUT_MS / 1000) from None
-        raise
+        if fired or type(ex).__name__ == "TimeoutError":
+            why = f"timed out after {secs + DRIVER_GRACE if fired else secs:g} s"
+        elif driverpipe.dead(st.pw):
+            why = "failed: the browser driver (node) died while connecting"
+        else:
+            why = f"failed: {(str(ex).splitlines() or [''])[0][:200] or type(ex).__name__}"
+        # a driver whose connect failed is not reused: after a timeout it still holds half-attached tabs, and
+        # patchright's crashes a moment later (uncaught "Network.setCacheDisabled ... session closed")
+        driverpipe.kill(st.pw)
+        disconnect()
+        raise WbError(f"connecting to the browser at {ENDPOINT} {why}. {_stuck_report()}") from None
     if st.on_connect is not None:
         st.on_connect(st.browser)
     return st.browser
@@ -516,7 +569,7 @@ def _drop_connection():
     """Forget this thread's browser connection (and what was cached for it); keep the driver running."""
     st = _tls
     try:
-        if st.browser is not None:
+        if st.browser is not None and not driverpipe.dead(st.pw):
             st.browser.close()
     except Exception:
         pass
@@ -528,12 +581,13 @@ def disconnect():
     """Drop this thread's CDP connection and driver. On connect_over_cdp, browser.close() only
     disconnects — Edge stays up."""
     st = _tls
-    _drop_connection()
-    try:
-        if st.pw is not None:
-            st.pw.stop()
-    except Exception:
-        pass
+    with driverpipe.watchdog(st.pw, DRIVER_GRACE):     # a stuck tab must not keep the process from ending
+        _drop_connection()
+        try:
+            if st.pw is not None:
+                st.pw.stop()
+        except Exception:
+            pass
     st.pw = None
 
 
@@ -663,12 +717,17 @@ def handle_dialog(dialog, session, leave_foreign=False, sink=None):
         if scope is not None:
             session = scope.session
         if not _owns(page, session):
-            if not leave_foreign:
+            if not leave_foreign and _shut_locally(page) != "filled":
                 _driver_default(dialog)
             return None
         kind = dialog.type
+        shut = _shut_locally(page)
+        if shut == "filled" or st.typing:            # nothing of it is kept: its text may be what was typed
+            if st.typing or kind == "beforeunload" or not _leave_to_user(dialog, kind):
+                dialog.accept() if kind in ("alert", "beforeunload") else dialog.dismiss()
+            return None
         how, text = dialog_decision(kind, scope.policy if scope is not None else None)
-        rec = {"type": kind, "message": (dialog.message or "")[:1000], "url": page.url,
+        rec = {"type": kind, "message": NOT_SHOWN if shut else (dialog.message or "")[:1000], "url": "" if shut else page.url,
                "tabId": _page_tid(page), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
         try:
             if how == "accept":
@@ -690,6 +749,23 @@ def handle_dialog(dialog, session, leave_foreign=False, sink=None):
         return rec
     except Exception:
         return None     # already handled elsewhere / the page went away
+
+
+USER_DIALOG = 120           # s the user has to answer a dialog on a filled-in tab
+
+
+def _leave_to_user(dialog, kind):
+    """A dialog on a filled-in tab is part of the user's check ("Send it?"): dismissing it would undo their click. It
+    stays open for them, for a while only, since an open dialog keeps every other client from connecting. -> left open?"""
+    loop, impl = getattr(dialog, "_loop", None), getattr(dialog, "_impl_obj", None)
+    if loop is None or impl is None:
+        return False
+
+    def late():
+        t = loop.create_task(impl.accept() if kind == "alert" else impl.dismiss())
+        t.add_done_callback(lambda t: t.cancelled() or t.exception())      # the user was faster: not an error
+    loop.call_later(USER_DIALOG, late)
+    return True
 
 
 def _on_ctx_dialog(dialog):
@@ -784,6 +860,231 @@ def _save(m, session=None):
                     pass
 
 
+# ---------- filled-in tabs (sealed.py) ----------
+# A tab bw-fill typed a document or card number of the user's into (bw-fill --id-field) is shut as a whole: no address, title, text, picture, traffic, dialog
+# or error of it leaves this module. Refusing is the default. Every action says in ON_FILLED how it deals with such a tab;
+# one that is not listed there does not run at all while there is one. What an action took from a page is held back until
+# the tab was looked at once more (_check_open), because the seal is set before the first key: what passes that look was
+# taken before anything was typed.
+
+NOT_SHOWN = "a document or card number was filled in: not shown"
+SHUT = {
+    "filled": "這頁已代填，不給看 (bw-fill typed a document or card number of the user's into this tab, or it can't be told from one that was: "
+              "nothing of it is shown until it is closed). What works on it: handoff {message} (the user checks the page and "
+              "sends it) and close_session. For other work use another session",
+    "site": "這頁已代填，不給看 (bw-fill typed a document or card number into a tab on this site that is still open; the site's other "
+            "tabs could show it, so they are shut until close_session has closed it)",
+    "own page": "這頁已代填，不給看 (the browser's own pages list titles and addresses of tabs, and bw-fill typed a document or card number in this profile)",
+}
+
+
+class Sealed(WbError):
+    """The tab is shut to the agent. The message is one of SHUT, never anything from the page."""
+
+
+# what each action does about a filled-in tab
+#   refuse   works on one tab, and not on a shut one
+#   tabs     deals with every tab it touches itself: a shut one is skipped, listed without address and title, or refused
+#   steps    its steps are actions of their own
+#   user     a form of its own for a shut tab
+#   close    says how many tabs it closed, nothing about them
+ON_FILLED = {"evaluate": "refuse", "fill": "refuse", "select": "refuse", "click": "refuse", "screenshot": "refuse", "save_as_pdf": "refuse",
+             "snapshot": "refuse", "cdp": "refuse", "wait": "refuse", "read": "refuse", "captcha_text": "refuse", "upload": "refuse",
+             "navigate": "tabs", "network_capture": "tabs", "list_tabs": "tabs", "list_browser_tabs": "tabs", "find_tab": "tabs",
+             "attach_tab": "tabs", "dialog": "tabs", "batch": "steps", "handoff": "user", "close_session": "close"}
+# cdp while a tab is shut: domains that reach no further than the tab itself (Target, Browser, Storage ... do)
+CDP_OWN_TAB = ("Accessibility", "Animation", "CSS", "DOM", "DOMDebugger", "DOMSnapshot", "Debugger", "Emulation", "Fetch", "Input", "Log",
+               "Network", "Overlay", "Page", "Performance", "Profiler", "Runtime", "Security", "WebAuthn")
+CDP_COOKIES = ("Network.getAllCookies", "Network.getCookies", "Page.getCookies")       # any site's
+
+
+def _seal_dir():
+    return PROFILE / sealed.DIR
+
+
+def _seals():
+    """None when bw-fill was never used in this profile (one failed directory listing)."""
+    return sealed.load(_seal_dir())
+
+
+def _shut(st, tid, *urls):
+    return None if st is None else st.shut(tid, urls, PORT)
+
+
+def _page_urls(page):
+    frames = getattr(page, "frames", None)
+    return [page.url, *(f.url or "" for f in (frames if isinstance(frames, list) else []))]
+
+
+def _shut_page(page, st=None):
+    """Why this page is shut to the agent (a key of SHUT), or None. Asks the tab's id if need be."""
+    st = st or _seals()
+    return None if st is None else _shut(st, target_id(page) if st.active else None, *_page_urls(page))
+
+
+def _shut_locally(page):
+    """The same without a round trip to the page, which a dialog may be blocking. A tab not known yet is what its opener is."""
+    st = _seals()
+    if st is None:
+        return None
+    tid = _page_tid(page)
+    if tid is None and st.active:
+        op = getattr(getattr(page, "_impl_obj", None), "_opener", None)
+        tid = next((t for p, t in list(_tls.tid.values()) if op is not None and getattr(p, "_impl_obj", None) is op), None)
+    return _shut(st, tid, *_page_urls(page))
+
+
+def _check_open(page):
+    """Raise Sealed when the page is shut. Called before a page is used, and again before anything taken from it is
+    returned, written or sent on."""
+    if _seals() is None:
+        return
+    try:
+        why = _shut_page(page)
+    except Exception:                       # the tab is gone, or can't be asked
+        why = "filled" if _seals().active else None
+    if why:
+        raise Sealed(SHUT[why])
+
+
+def _check_url(url):
+    why = _shut_url(url)
+    if why:
+        raise Sealed(SHUT[why])
+
+
+def _shut_url(url):
+    st = _seals()
+    if st is None:
+        return None
+    return "site" if st.on_site(url) else "own page" if st.own_page(url, PORT) else None
+
+
+def check_session(session):
+    """Raise Sealed when the session's current tab is shut (library callers that hold a page: recipe.py)."""
+    st = _seals()
+    if st is None or not (st.active or (_load().get(session) or {}).get("tabs")):
+        return
+    try:
+        _current(_ctx(), session)
+    except NoTab:
+        pass
+
+
+def _session_tabs(session):
+    """The session's own tabs (not borrowed) from the file; None when it can't be read just now."""
+    for _ in range(10):
+        try:
+            e = json.loads(SESSIONS_FILE.read_text(encoding="utf-8")).get(session) or {}
+            return [t for t in e.get("tabs") or [] if t not in (e.get("borrowed") or [])]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, AttributeError):
+            time.sleep(0.02)
+    return None
+
+
+def unrecorded(session):
+    """Is nothing of the session recorded? A private tab (bw-save), or a filled-in one among its own."""
+    if private_session(session):
+        return True
+    st = _seals()
+    if st is None or not st.active:
+        return False
+    tabs = _session_tabs(session)
+    return tabs is None or any(st.tab(t) for t in tabs)
+
+
+def seal(session, page):
+    """Shut the page's tab to the agent, before the first key is typed. Raises sealed.Sealing if that did not work."""
+    ctx, tid = _ctx(), target_id(page)
+
+    def tabs():
+        named = [t for e in _load().values() if isinstance(e, dict) for t in e.get("tabs") or []]
+        return _live_targets(ctx), named
+    _live_targets(ctx)                      # brings the files of an earlier seal up to date
+    sealed.put(_seal_dir(), tid, page.url, session, _browser_id(version()), tabs)
+
+
+def _new_page(ctx):
+    """A tab an ordinary session opens itself."""
+    page = ctx.new_page()
+    if _seals() is not None:
+        sealed.opened(_seal_dir(), target_id(page))
+    return page
+
+
+# A tab bw-save or bw-rotate typed a password into is "private" until its session closes: the daemon records nothing
+# of the session, network_capture refuses, and what the page's password fields hold is cut out of every reply
+# and of the snapshot texts kept on disk. An accident guard: code that hunts for the value can still get it.
+
+def mark_private(session, page):
+    m = _load()
+    e = _entry(m, session)
+    tid = target_id(page)
+    if tid not in e.setdefault("private", []):
+        e["private"].append(tid)
+        _save(m, session)
+
+
+def is_borrowed(session, page):
+    return target_id(page) in ((_load().get(session) or {}).get("borrowed") or [])
+
+
+def _private_tabs(session=None):
+    """targetIds of the private tabs (of one session). None = the session file can't be read just now."""
+    for _ in range(10):
+        try:
+            m = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return set()
+        except (OSError, ValueError):       # being replaced by another process
+            time.sleep(0.02)
+            continue
+        return {t for s, e in m.items() if session in (None, s) and isinstance(e, dict) for t in e.get("private") or []}
+    return None
+
+
+def private_session(session):
+    """Does the session have a private tab? True when that can't be told."""
+    return _private_tabs(session) != set()
+
+
+_JS_TYPED_SECRETS = """() => { const out = [], walk = root => { for (const e of root.querySelectorAll('*')) {
+  if (e.shadowRoot) walk(e.shadowRoot);
+  if (e.tagName === 'INPUT' && e.value && (e.type === 'password'
+      || /passw|pwd|密碼/i.test([e.name, e.id, e.autocomplete, e.placeholder, e.getAttribute('aria-label')].join(' ')))) out.push(e.value) } };
+  walk(document); return out }"""
+_SEEN_SECRETS = {}         # {targetId: values}, in memory: a page after the submit may print what was typed
+
+
+def _private_values(page):
+    """None for an ordinary tab; for a private one every value its password fields hold now or held before."""
+    tabs = _private_tabs()
+    if tabs == set():
+        return None
+    tid = target_id(page)
+    if tabs is not None and tid not in tabs:
+        return None
+    seen = _SEEN_SECRETS.setdefault(tid, set())
+    seen.update(v for v in page.evaluate(_JS_TYPED_SECRETS) if len(v) >= 4)
+    return seen
+
+
+def _hide(x, values):
+    """x (any JSON value) with the values cut out: as they are, URL-encoded (three ways) or JSON-escaped."""
+    if isinstance(x, dict):
+        return {k: _hide(v, values) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_hide(v, values) for v in x]
+    if isinstance(x, str):
+        for v in sorted(values, key=len, reverse=True):
+            for form in (v, urllib.parse.quote(v, safe=""), urllib.parse.quote(v, safe="!*'()~"),
+                         urllib.parse.quote_plus(v, safe="*"), json.dumps(v, ensure_ascii=False)[1:-1]):
+                x = x.replace(form, "<hidden>")
+    return x
+
+
 def _entry(m, session):
     # {"tabs": [targetId...], "borrowed": [targetId...], "current": targetId,
     #  "ids": {targetId: "t1"...}, "next_id": 2}   (ids / next_id since v0.4; old entries get them lazily)
@@ -840,7 +1141,7 @@ def _pages_by_tid(ctx):
 def _live_targets(ctx):
     """{targetId: targetInfo} of the browser's page targets in ONE Target.getTargets call (~3 ms), or None
     when that is not possible (then callers fall back to resolving every page)."""
-    st = _tls
+    st, seals = _tls, _seals()              # the seals first: see sealed.settle
     try:
         if st.bcdp is None or st.bcdp[0] is not ctx:
             st.bcdp = (ctx, ctx.browser.new_browser_cdp_session())
@@ -848,7 +1149,13 @@ def _live_targets(ctx):
     except Exception:
         st.bcdp = None
         return None
-    return {t["targetId"]: t for t in infos if t.get("type") == "page"}
+    live = {t["targetId"]: t for t in infos if t.get("type") == "page"}
+    if seals is not None and seals.seals:
+        try:
+            sealed.settle(_seal_dir(), seals, live, _browser_id(version()))
+        except OSError:
+            pass                            # not brought up to date: what is shut stays shut
+    return live
 
 
 def _page_of(ctx, tid, url=None):
@@ -906,9 +1213,11 @@ def _note_adopted(m, e, session, targets):
     new = adopt_popups(m, e, targets)
     if new:
         _save(m, session)
+        st = _seals()
         for t in new:
+            url = targets[t].get("url") or ""
             _tls.adopted.append((session, {"tabId": t, "tab": assign_tab_id(e, t),
-                                           "url": targets[t].get("url") or ""}))
+                                           "url": NOT_SHOWN if _shut(st, t, url) else url}))
     return new
 
 
@@ -938,21 +1247,26 @@ def _add(m, e, tid, session, borrowed=False):
     _save(m, session)
 
 
-def _current(ctx, session):
+def _current(ctx, session, shut_too=False):
+    """The session's current tab. A shut one is refused (shut_too: for handoff, which shows the agent nothing of it)."""
     m, e, pages = _session_pages(ctx, session, current_only=True)
     _save(m, session)
     for t, p in pages:
         if t == e["current"]:
+            if not shut_too:
+                _check_open(p)
             return p
     raise NoTab(f"session {session!r} has no tab — navigate first")
 
 
 def _tab_info(t, p, cur=None, e=None):
     try:
-        title = p.title()
+        url, title = p.url, p.title()
     except Exception:
-        title = ""
-    out = {"tabId": t, "url": p.url, "title": title, "active": t == cur}
+        url, title = p.url, ""
+    out = {"tabId": t, "url": url, "title": title, "active": t == cur}
+    if _shut(_seals(), t, url, *_page_urls(p)):      # asked after the two were read
+        out.update(url="", title="", filled_in=True)
     if e is not None and t in (e.get("ids") or {}):
         out["tab"] = e["ids"][t]
     return out
@@ -967,6 +1281,7 @@ def _guard(url):
         guard.check_host(url, tickets=False)
     except guard.HostRefused as ex:
         raise WbError(str(ex)) from None
+    _check_url(url)
 
 
 def _navigate(ctx, session, a):
@@ -978,8 +1293,10 @@ def _navigate(ctx, session, a):
     page = None
     if not a.get("newTab"):
         page = next((p for t, p in pages if t == e["current"]), None)
+        if page is not None and _shut_page(page) == "filled":       # never away from what the user is about to check
+            raise Sealed(SHUT["filled"])
     if page is None:
-        page = ctx.new_page()
+        page = _new_page(ctx)
         # registered before the load: a dialog the page raises while loading belongs to this session
         # (the daemon handles it), and a failed load leaves no tab outside the session
         _add(m, e, target_id(page), session)
@@ -988,6 +1305,7 @@ def _navigate(ctx, session, a):
     _add(m, e, tid, session)
     out = {"success": True, "url": page.url, "tabId": tid, "tab": e["ids"][tid], "title": page.title(),
            "status": resp.status if resp else None}
+    _check_open(page)
     rec = saved_recipes(page.url) or saved_recipes(url)
     if rec:
         out["recipes"] = rec
@@ -1113,6 +1431,49 @@ def _fill_one(page, sel, val, a):
         return {"success": True, "tag": r[0], "mode": r[1], "fallback": "js"}
 
 
+def upload_files(files):
+    """upload: files (a path or a list) -> absolute paths; every one must be an existing file."""
+    if isinstance(files, str):
+        files = [files]
+    if not files or not all(isinstance(f, str) and f for f in files):
+        raise WbError("upload: files required (a path or a list of paths)")
+    out = []
+    for f in files:
+        f = os.path.abspath(os.path.expanduser(f))
+        if not os.path.isfile(f):
+            raise WbError(f"upload: no such file: {f}")
+        out.append(f)
+    return out
+
+
+def _upload(page, a):
+    """Attach local files to a file input (Playwright set_input_files). selector: the <input type=file>
+    itself (hidden is fine), or the button / drop zone that opens a file chooser -- then it is clicked
+    and the chooser answered. -> {success, files: [names], via: "input"|"chooser"}."""
+    given = a.get("selector")
+    if not given:
+        raise WbError("upload: selector required")
+    files = upload_files(a.get("files"))
+    sel = _fsel(page, a, given)
+    multi = _multi_match(page, sel, given)
+    timeout = a.get("timeout", 10000)
+    loc = page.locator(sel).first
+    if not loc.count():
+        raise WbError(f"upload: no element matches {sel!r}")
+    try:
+        if loc.evaluate("e => e.tagName === 'INPUT' && e.type === 'file'"):
+            loc.set_input_files(files, timeout=timeout)
+            via = "input"
+        else:
+            with page.expect_file_chooser(timeout=timeout) as fc:
+                loc.click(timeout=timeout)
+            fc.value.set_files(files, timeout=timeout)
+            via = "chooser"
+    except Exception as ex:
+        raise WbError(f"upload: {sel!r}: {_first_line(ex)[:200]}") from None
+    return {"success": True, "files": [os.path.basename(f) for f in files], "via": via, **multi}
+
+
 def _select(page, a):
     """Choose an option of a <select> (frame-piercing selectors work) through Playwright select_option:
     value (an option's value, or else its label) | label | index; lists for a multiple select. Waits up
@@ -1158,13 +1519,34 @@ def _click(page, a):
         if native:
             raise WbError(f"click: {given} is an <option> of a <select>; use select {{selector: <its combobox "
                           "ref or selector>, label: <the option text>}")
-    loc.click(timeout=a.get("timeout", 10000))
+    via = _click_or_label(loc, a.get("timeout", 10000))
     try:
         tag, text = loc.evaluate("e => [e.tagName.toLowerCase(), (e.innerText||e.value||'').trim().slice(0,100)]",
                                  timeout=1000)
     except Exception:   # the click navigated away — the element is gone, the click still happened
         tag, text = "", ""
-    return {"success": True, "tag": tag, "text": text, **multi}
+    return {"success": True, "tag": tag, "text": text, **({"via": via} if via else {}), **multi}
+
+
+def _click_or_label(loc, timeout):
+    """Click; a checkbox / radio whose own <label> covers it (styled forms: Springer Snapp, 2026-12-24)
+    times out on "label intercepts pointer events" — click that label instead. -> "label" or None."""
+    try:
+        boxed = loc.evaluate("e => e.tagName === 'INPUT' && /^(checkbox|radio)$/.test(e.type) && !!(e.labels && e.labels.length)",
+                             timeout=1000)
+    except Exception:
+        boxed = False
+    if not boxed:
+        loc.click(timeout=timeout)
+        return None
+    try:
+        loc.click(timeout=min(timeout, 2000))
+        return None
+    except Exception as e:
+        if "intercepts pointer events" not in str(e):
+            raise
+    loc.evaluate_handle("e => e.labels[0]").as_element().click(timeout=timeout)
+    return "label"
 
 
 def _out_path(a, ext):
@@ -1180,13 +1562,15 @@ def _screenshot(page, a):
     fmt = (a.get("format") or "png").lower()
     fmt = "jpeg" if fmt in ("jpg", "jpeg") else "png"
     path = _out_path(a, "jpg" if fmt == "jpeg" else "png")
-    kw = {"path": path, "type": fmt}
+    kw = {"type": fmt}
     if fmt == "jpeg" and a.get("quality") is not None:
         kw["quality"] = int(a["quality"])
     if a.get("selector"):
-        page.locator(_sel(page, a["selector"])).first.screenshot(**kw)
+        data = page.locator(_sel(page, a["selector"])).first.screenshot(**kw)
     else:
-        page.screenshot(**kw)
+        data = page.screenshot(**kw)
+    _check_open(page)
+    Path(path).write_bytes(data)
     return {"format": fmt, "path": path, "sizeBytes": os.path.getsize(path), "mimeType": f"image/{fmt}"}
 
 
@@ -1196,7 +1580,7 @@ def _save_as_pdf(page, a):
     landscape, bg = bool(a.get("landscape", False)), bool(a.get("print_background", True))
     scale = float(a.get("scale", 1))
     try:
-        page.pdf(path=path, format=fmt, landscape=landscape, print_background=bg, scale=scale)
+        data = page.pdf(format=fmt, landscape=landscape, print_background=bg, scale=scale)
     except Exception:   # fallback: raw CDP (both paths verified headed in r1029-09)
         import base64
         s = page.context.new_cdp_session(page)
@@ -1204,9 +1588,11 @@ def _save_as_pdf(page, a):
             r = s.send("Page.printToPDF", {"landscape": landscape, "printBackground": bg, "scale": scale})
         finally:
             s.detach()
-        Path(path).write_bytes(base64.b64decode(r["data"]))
-    return {"path": path, "sizeBytes": os.path.getsize(path), "mimeType": "application/pdf",
-            "pageTitle": page.title()}
+        data = base64.b64decode(r["data"])
+    title = page.title()
+    _check_open(page)
+    Path(path).write_bytes(data)
+    return {"path": path, "sizeBytes": os.path.getsize(path), "mimeType": "application/pdf", "pageTitle": title}
 
 
 _INTERACTIVE = ("button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox", "listbox",
@@ -1741,6 +2127,7 @@ def _snapshot(page, a):
     sel = _sel(page, given) if given else "body"
     a = {**a, "selector": sel}
     timeout = a.get("timeout", 10000)
+    hidden = _private_values(page)
     fs = _frame_scope(page, a)
     scope = None if sel == "body" else sel
     if fs is None:
@@ -1751,11 +2138,17 @@ def _snapshot(page, a):
         sections = [{"depth": 0, "raw": raw, "scope": scope, "prefix": pfx, "furl": root.url if pfx else None}]
         if walk:
             _walk_frames(root, pfx, lambda f: _frame_aria(f, CHILD_TIMEOUT), sections)
+    if hidden is not None:              # before any of it is stored; asked again: it may have been typed meanwhile
+        hidden = hidden | _private_values(page)
+        for sec in sections:
+            sec["raw"] = _hide(sec.get("raw") or "", hidden)
     refs, delta = bool(a.get("refs")), bool(a.get("delta"))
     tid = target_id(page) if (refs or delta) else None
+    url, title = page.url, page.title()
+    _check_open(page)                   # from here on it is written to the ref files
     if refs:
         store = _ref_store(_tls.session)
-        alloc = ref_allocator(store, tid, page.url)
+        alloc = ref_allocator(store, tid, url)
     q = str(a["query"]).lower() if a.get("query") else ""
     for sec in sections:
         raw = sec["raw"].splitlines()
@@ -1786,12 +2179,12 @@ def _snapshot(page, a):
         _save_ref_store(_tls.session, store)
     full = sum(len(sec["raw"]) for sec in sections)
     text = assemble_sections(sections)
-    out = {"url": page.url, "title": page.title()}
+    out = {"url": url, "title": title}
     if refs and alloc.full:
         out["refs_note"] = (f"only the first {MAX_REFS} nodes got a ref; narrow with selector / query / "
                             "interactive_only for refs further down")
     if refs or delta:
-        kind = _delta_step(tid, a, page.url, text)      # also stored for refs: a later delta diffs against it
+        kind = _delta_step(tid, a, url, text)      # also stored for refs: a later delta diffs against it
         if not delta or a.get("offset"):
             kind = None
         if kind is not None and kind[0] == "unchanged":
@@ -1965,7 +2358,7 @@ def _network_capture(page, a):
                     return
             elif rt not in types:
                 return
-            if flt and flt not in r.url:
+            if (flt and flt not in r.url) or _shut_url(r.url):
                 return
             caps.append(r)
         except Exception:
@@ -2002,20 +2395,28 @@ def _network_capture(page, a):
             item["post_data_truncated"] = len(pd) > 4000
         try:
             b = r.body()
+            _check_open(page)
             ext = "json" if "json" in item["mime"] else "txt"
             p = body_dir / f"{i:03d}.{ext}"
             p.write_bytes(b)
             item["body_path"], item["body_bytes"] = str(p), len(b)
+        except Sealed:
+            raise
         except Exception as ex:   # redirects / evicted bodies
             item["body_error"] = str(ex).splitlines()[0][:120]
         out.append(item)
-    return {"url": page.url, "count": len(out), "body_dir": str(body_dir), "requests": out}
+    rep = {"url": page.url, "count": len(out), "body_dir": str(body_dir), "requests": out}
+    _check_open(page)
+    return rep
 
 
 def _network_capture_action(ctx, session, a):
     """network_capture needs a tab to record on. With trigger.navigate it is "open the page and record
     it", so a session without a live tab gets a new one (registered, so close_session closes it);
     any other trigger acts on the current tab and still raises NoTab if there is none."""
+    if private_session(session):
+        raise WbError("network_capture: bw-save or bw-rotate typed a password into a tab of this session, so its traffic is not "
+                      "captured; use another session")
     trig = a.get("trigger") or {}
     url = trig.get("navigate") if isinstance(trig, dict) else None
     if not url:
@@ -2024,14 +2425,20 @@ def _network_capture_action(ctx, session, a):
     m, e, pages = _session_pages(ctx, session, current_only=True)
     page = next((p for t, p in pages if t == e["current"]), None)
     if page is None:
-        page = ctx.new_page()
+        page = _new_page(ctx)
         _add(m, e, target_id(page), session)
     else:
         _save(m, session)
+        if _shut_page(page) == "filled":
+            raise Sealed(SHUT["filled"])
     return _network_capture(page, a)
 
 
 def _cdp(page, a):
+    st = _seals()
+    if st is not None and st.active and (str(a.get("method")).split(".")[0] not in CDP_OWN_TAB or a["method"] in CDP_COOKIES):
+        raise Sealed("cdp: while a filled-in tab is open only methods of these domains run, which reach no other tab: "
+                     + ", ".join(CDP_OWN_TAB) + "; and none that read cookies")
     s = page.context.new_cdp_session(page)
     try:
         return s.send(a["method"], a.get("params") or {})
@@ -2052,33 +2459,36 @@ def _list_browser_tabs(ctx, session, a):
 def _find_tab(ctx, session, a):
     url = a.get("url") or ""
     m, e, pages = _session_pages(ctx, session)
-    hit = next(((t, p) for t, p in pages if p.url.startswith(url)), None)
+    st = _seals()                           # a shut tab is passed over: whether its address matches would tell it
+    hit = next(((t, p) for t, p in pages if p.url.startswith(url) and not _shut(st, t, *_page_urls(p))), None)
     borrowed = False
     if hit is None and a.get("active"):   # borrow a tab this session did not open
         hit = _find_any(ctx, lambda u: u.startswith(url))
         borrowed = hit is not None
     if hit is None:
         _save(m, session)
-        raise NoTab(f"find_tab: no tab matching {url!r}")
+        raise NoTab(f"find_tab: no tab matching {url!r}" + (" (filled-in tabs are not looked at)" if st is not None and st.active else ""))
     _add(m, e, hit[0], session, borrowed=borrowed or hit[0] in e["borrowed"])
-    return {"success": True, "url": hit[1].url, "tabId": hit[0], "tab": e["ids"][hit[0]],
+    at = hit[1].url
+    _check_open(hit[1])
+    return {"success": True, "url": at, "tabId": hit[0], "tab": e["ids"][hit[0]],
             "borrowed": hit[0] in e["borrowed"]}
 
 
 def _find_any(ctx, match):
     """(targetId, page) of the first page in the whole browser whose URL satisfies match(url), or None.
     Uses the target list to pick the candidate, so only that page is resolved."""
-    live = _live_targets(ctx)
+    live, st = _live_targets(ctx), _seals()
     if live is None:
-        return next(((t, p) for t, p in _pages_by_tid(ctx).items() if match(p.url)), None)
+        return next(((t, p) for t, p in _pages_by_tid(ctx).items() if match(p.url) and not _shut(st, t, *_page_urls(p))), None)
     for p in ctx.pages:                      # page order (as before), cheap ones first: already resolved
         t = cached_target_id(p)
-        if t is not None and t in live and match(p.url):
+        if t is not None and t in live and match(p.url) and not _shut(st, t, *_page_urls(p)):
             return t, p
     for t, info in live.items():
-        if match(info.get("url") or ""):
+        if match(info.get("url") or "") and not _shut(st, t, info.get("url") or ""):
             p = _page_of(ctx, t, info.get("url"))
-            if p is not None and match(p.url):
+            if p is not None and match(p.url) and not _shut(st, t, *_page_urls(p)):
                 return t, p
     return None
 
@@ -2097,27 +2507,69 @@ def _attach_tab(ctx, session, a):
     if page is None:
         _save(m, session)
         raise NoTab(f"attach_tab: no tab {tid!r}")
+    _check_open(page)
     mine = tid in e["tabs"] and tid not in e["borrowed"]
     _add(m, e, tid, session, borrowed=not mine)
-    return {"success": True, "tabId": tid, "tab": e["ids"][tid], "url": page.url, "title": page.title(),
-            "borrowed": not mine}
+    out = {"success": True, "tabId": tid, "tab": e["ids"][tid], "url": page.url, "title": page.title(),
+           "borrowed": not mine}
+    _check_open(page)
+    return out
+
+
+def _live_ids(ctx):
+    """ids of the browser's open tabs: over the connection, else over HTTP; None when neither answers."""
+    live = _live_targets(ctx) if ctx is not None else None
+    if live is not None:
+        return set(live)
+    tabs = tabprobe.targets(ENDPOINT)
+    return None if tabs is None else {t["id"] for t in tabs if t["type"] == "page"}
+
+
+def _close_tab(ctx, tid):
+    """Ask the BROWSER to close a tab. Not page.close(): that needs the page object, which a tab that does
+    not answer never gives us, and it waits for the tab without a time limit."""
+    if ctx is not None and _live_targets(ctx) is not None:
+        try:
+            _tls.bcdp[1].send("Target.closeTarget", {"targetId": tid})
+            return
+        except Exception:
+            pass
+    tabprobe.close(ENDPOINT, tid)
 
 
 def _close_session(ctx, session, a):
-    m, e, pages = _session_pages(ctx, session)
-    closed = 0
-    for t, p in pages:
-        if t in e["borrowed"]:
-            continue
-        try:
-            p.close()
-            closed += 1
-        except Exception:
-            pass
-    m.pop(session, None)
+    """ctx None: no connection could be made (a tab blocks every connect), so work over HTTP. Success only
+    when the session's own tabs are really gone; one that is not stays registered, so a retry finds it."""
+    m = _load()
+    e = _entry(m, session)
+    targets = _live_targets(ctx) if ctx is not None else None
+    if targets is not None:
+        _note_adopted(m, e, session, targets)
+    own = [t for t in e["tabs"] if t not in e["borrowed"]]
+    live = _live_ids(ctx)
+    todo = own if live is None else [t for t in own if t in live]
+    for t in todo:
+        _close_tab(ctx, t)
+    left, end = list(todo), time.monotonic() + CLOSE_WAIT
+    while left:
+        live = _live_ids(ctx)
+        if live is not None:
+            left = [t for t in left if t in live]
+        if not left or time.monotonic() > end:
+            break
+        time.sleep(0.1)
+    if left:
+        e["tabs"] = [t for t in e["tabs"] if t in left or t in e["borrowed"]]
+        e["current"] = left[-1]
+    else:
+        m.pop(session, None)
     _save(m, session)
+    if left:
+        return {"success": False, "closed": len(todo) - len(left), "left": left,
+                "error": "these tabs are still open; run close_session again, or close them with "
+                         f"curl {ENDPOINT}/json/close/<id>"}
     _forget_refs(session)
-    return {"success": True, "closed": closed}
+    return {"success": True, "closed": len(todo)}
 
 
 _JS_TEXT_PRESENT = "t => !!document.body && document.body.innerText.includes(t)"
@@ -2388,13 +2840,22 @@ def _handoff(ctx, session, a):
     and wait for: the button, the `until` condition, or the timeout. Dialogs on the session's tabs are still
     handled at once (this action's `dialog` policy, else the default): a dialog left open would block every
     other connection to the browser."""
+    page = _current(ctx, session, shut_too=True)
+    st = _seals()
+    shut = _shut_page(page, st) if st is not None else None
+    if shut and shut != "filled":
+        raise Sealed(SHUT[shut])
+    if shut and set(a) - {"message", "timeout"}:
+        # until, a dialog policy or a snapshot would each tell something about the page, or answer for the user
+        raise Sealed("handoff: on a filled-in tab only message and timeout; " + SHUT["filled"])
     msg, cond, timeout = parse_handoff(a)
-    page = _current(ctx, session)
     t0 = time.monotonic()
 
     def done(how, extra=None):
-        out = {"success": how != "timeout", "how": how, "waited_ms": int((time.monotonic() - t0) * 1000),
-               "url": page.url}
+        out = {"success": how != "timeout", "how": how, "waited_ms": int((time.monotonic() - t0) * 1000)}
+        if not shut:
+            out["url"] = page.url
+            _check_open(page)               # filled in meanwhile, by a command run at the same time
         out.update(extra or {})
         return out
     if cond is not None and condition_now(page, *cond):
@@ -2408,12 +2869,16 @@ def _handoff(ctx, session, a):
         page.bring_to_front()                       # CDP Page.bringToFront
     except Exception:
         pass
-    try:
-        title = page.title()
-    except Exception:
-        title = ""
-    host = urllib.parse.urlsplit(page.url).hostname or page.url[:40]
-    note = (f"{msg}\nTab \"{title[:60]}\" ({host}); waiting up to {max(timeout // 60000, 1)} min. Press "
+    if shut:
+        where = "The filled-in tab in the agent browser"
+    else:
+        try:
+            title = page.title()
+        except Exception:
+            title = ""
+        where = f"Tab \"{title[:60]}\" ({urllib.parse.urlsplit(page.url).hostname or page.url[:40]})"
+        _check_open(page)
+    note = (f"{msg}\n{where}; waiting up to {max(timeout // 60000, 1)} min. Press "
             f"\"{HANDOFF_BUTTON}\" in the page when finished.")
     threading.Thread(target=notify.notify, args=("deja-browser: your turn", note), daemon=True,
                      name="deja-handoff-notify").start()
@@ -2457,10 +2922,10 @@ SESSION_ACTIONS = {"navigate": _navigate, "network_capture": _network_capture_ac
                    "batch": _batch, "dialog": _dialog_action, "handoff": _handoff}
 PAGE_ACTIONS = {"evaluate": _evaluate, "fill": _fill, "select": _select, "click": _click, "screenshot": _screenshot,
                 "save_as_pdf": _save_as_pdf, "snapshot": _snapshot, "cdp": _cdp, "wait": _wait,
-                "read": _read, "captcha_text": _captcha_text}
+                "read": _read, "captcha_text": _captcha_text, "upload": _upload}
 
 
-_MAY_OPEN = {"navigate", "click", "fill", "select", "evaluate", "cdp", "network_capture", "captcha_text",
+_MAY_OPEN = {"navigate", "click", "fill", "select", "upload", "evaluate", "cdp", "network_capture", "captcha_text",
              "wait", "handoff"}   # actions after which new popups are looked for (one Target.getTargets)
 
 
@@ -2476,10 +2941,11 @@ def _fill_popup_urls(ctx, page, popups, timeout=2.0):
                 time.sleep(0.1)
         except Exception:
             time.sleep(0.1)
-        targets = _live_targets(ctx) or {}
+        targets, st = _live_targets(ctx) or {}, _seals()
         for p in popups:
             if not p.get("url"):
-                p["url"] = (targets.get(p["tabId"]) or {}).get("url") or ""
+                url = (targets.get(p["tabId"]) or {}).get("url") or ""
+                p["url"] = NOT_SHOWN if _shut(st, p["tabId"], url) else url
 
 
 def _follow_popup(ctx, session, page, popups, a):
@@ -2492,7 +2958,7 @@ def _follow_popup(ctx, session, page, popups, a):
         if waiter is None:
             try:
                 waiter = _current(ctx, session)
-            except NoTab:
+            except WbError:
                 waiter = None
         while time.monotonic() < end and not found:
             if waiter is not None:
@@ -2511,7 +2977,7 @@ def _follow_popup(ctx, session, page, popups, a):
     return found
 
 
-THEN_SNAPSHOT = {"click", "fill", "select", "navigate", "batch", "handoff"}
+THEN_SNAPSHOT = {"click", "fill", "select", "upload", "navigate", "batch", "handoff"}
 THEN_SNAPSHOT_DEFAULT = {"interactive_only": True, "refs": True}
 
 
@@ -2620,11 +3086,19 @@ def wb(action, args=None, session="default"):
     fn = SESSION_ACTIONS.get(action) or PAGE_ACTIONS.get(action)
     if fn is None:
         raise WbError(f"unsupported action: {action}")
+    seals = _seals()
+    if action not in ON_FILLED and seals is not None and seals.active:
+        raise Sealed(f"{action}: does not say how it deals with a filled-in tab (browser.ON_FILLED), so it does not run while one is open")
     policy = parse_dialog_policy(args.get("dialog"))
     st = _tls
     st.session = session
     outer = st.scope is None
-    ctx = _ctx()
+    try:
+        ctx = _ctx()
+    except WbError:
+        if action != "close_session" or not (_load().get(session) or {}).get("tabs"):
+            raise
+        return _close_session(None, session, args)   # the tab that blocks connecting may be this session's own
     # page actions resolve the tab first: that CDP round trip also delivers dialog events buffered since
     # the last call, so they count as late (default policy), not as this action's
     page = _current(ctx, session) if action in PAGE_ACTIONS else None
@@ -2633,13 +3107,21 @@ def wb(action, args=None, session="default"):
     scope = _Scope(session, policy)
     watch = _NavWatch(page) if page is not None and args.get("then_snapshot") and action in THEN_SNAPSHOT else None
     prev, st.scope = st.scope, scope
+    hidden = _wb_private(ctx, session, page)
     try:
         data = fn(page, args) if action in PAGE_ACTIONS else fn(ctx, session, args)
+        if page is not None:
+            _check_open(page)            # before anything of it is passed on
     except BaseException as ex:
         if watch is not None:
             watch.close()                # the action failed: no snapshot, take the listeners off
+        if isinstance(ex, Exception) and not isinstance(ex, Sealed):
+            _check_error(ctx, session, page)
         if isinstance(ex, WbError) and scope.dialogs:
             ex.args = (f"{ex} (dialog during this action: {_dialog_note(scope.dialogs)})",)
+        if hidden is not None and isinstance(ex, Exception):
+            # a click that times out quotes the element it met, value included; callers print and log errors
+            _raise_hidden(ex, hidden | (_wb_private(ctx, session, page) or set()))
         raise
     finally:
         st.scope = prev
@@ -2665,7 +3147,42 @@ def wb(action, args=None, session="default"):
                 data["more_dialogs"] = rc[1:]
         if outer and st.late_in_result and st.sink:
             data["dialogs"], st.sink = st.sink, []
+    if hidden is not None:
+        hidden = hidden | (_wb_private(ctx, session, page) or set())
+        data = _hide(data, hidden)
     return data
+
+
+def _check_error(ctx, session, page):
+    """An error may quote the page as well. Raises Sealed in its place when the tab it is about is shut."""
+    if _seals() is None:
+        return
+    try:
+        if page is None:
+            _current(ctx, session)
+        else:
+            _check_open(page)
+    except Sealed as ex:
+        raise Sealed(str(ex)) from None
+    except Exception:
+        pass
+
+
+def _raise_hidden(ex, values):
+    """The error again, the values cut out, without the original (a traceback would print that one too)."""
+    text = _hide(str(ex), values)
+    raise (type(ex) if type(ex) in (WbError, NoTab) else WbError)(
+        text if isinstance(ex, WbError) else f"{type(ex).__name__}: {text}") from None
+
+
+def _wb_private(ctx, session, page):
+    """What to cut out of an action's reply (see mark_private): None = an ordinary tab, nothing."""
+    try:
+        if page is None:
+            page = _current(ctx, session) if private_session(session) else None
+        return None if page is None else _private_values(page)
+    except Exception:           # the page is navigating or gone: what it held was noted by the action before
+        return set().union(*_SEEN_SECRETS.values())
 
 
 class _AutoLearn:

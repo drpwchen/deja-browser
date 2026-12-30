@@ -55,7 +55,7 @@ class FakeLocator:
         return [hit]
 
     def screenshot(self, path=None, type=None, quality=None):
-        Path(path).write_bytes(b"\xff\xd8shot")
+        return b"\xff\xd8shot"
 
     def aria_snapshot(self, timeout=None):
         return self.page.aria.get(self.sel, "- heading \"Hi\"\n" * 50)
@@ -117,12 +117,12 @@ class FakePage:
         return FakeLocator(self, sel)
 
     def screenshot(self, path=None, type=None, quality=None):
-        Path(path).write_bytes(b"shot")
+        return b"shot"
 
     def pdf(self, path=None, **kw):
         if self.pdf_raises:
             raise RuntimeError("PDF generation is only supported for headless")
-        Path(path).write_bytes(b"%PDF-1.4 fake")
+        return b"%PDF-1.4 fake"
 
     def on(self, event, handler):
         pass
@@ -168,6 +168,9 @@ class FakeBrowserCdp:
         self.ctx = ctx
 
     def send(self, method, params=None):
+        if method == "Target.closeTarget":
+            next(p for p in self.ctx.all_pages if p.tid == params["targetId"]).close()
+            return {"success": True}
         assert method == "Target.getTargets", method
         self.ctx.target_calls += 1
         return {"targetInfos": [{"targetId": p.tid, "type": "page", "url": p.url, "title": p.title(),
@@ -1147,7 +1150,55 @@ class SessionFileTest(_FakeBrowserCase):
         self.assertEqual(json.loads(ec.SESSIONS_FILE.read_text(encoding="utf-8"))["s1"]["tabs"], [r["tabId"]])
 
 
+class CloseSessionTest(_FakeBrowserCase):
+    """A tab that stays open must not be reported as closed, nor dropped from the session map."""
+
+    def saved(self):
+        return json.loads(ec.SESSIONS_FILE.read_text(encoding="utf-8"))
+
+    def test_a_tab_without_a_page_object_is_closed(self):
+        self.nav()                                 # a stuck tab: listed by the browser, never resolved
+        with mock.patch.object(ec, "_page_of", return_value=None):
+            self.assertEqual(ec.wb("close_session", {}, session="s1"), {"success": True, "closed": 1})
+        self.assertEqual(self.ctx.pages, [])
+        self.assertNotIn("s1", self.saved())
+
+    def test_a_tab_that_stays_open_is_reported_and_kept(self):
+        tid = self.nav()["tabId"]
+        with mock.patch.object(ec, "_close_tab"), mock.patch.object(ec, "CLOSE_WAIT", 0):
+            r = ec.wb("close_session", {}, session="s1")
+        self.assertEqual((r["success"], r["closed"], r["left"]), (False, 0, [tid]))
+        self.assertEqual(self.saved()["s1"]["tabs"], [tid])
+        self.assertEqual(ec.wb("close_session", {}, session="s1"), {"success": True, "closed": 1})
+
+    def test_without_a_connection_it_closes_over_http(self):
+        ec._save({"s1": {"tabs": ["MINE", "LENT"], "borrowed": ["LENT"], "current": "MINE"}})
+        tabs = [{"id": i, "type": "page", "url": "", "ws": ""} for i in ("MINE", "LENT", "OTHER")]
+
+        def close(endpoint, tid):
+            tabs[:] = [t for t in tabs if t["id"] != tid]
+        with mock.patch.object(ec, "_ctx", side_effect=ec.WbError("stuck")), \
+                mock.patch.object(ec.tabprobe, "targets", lambda e: list(tabs)), \
+                mock.patch.object(ec.tabprobe, "close", close):
+            self.assertEqual(ec.wb("close_session", {}, session="s1"), {"success": True, "closed": 1})
+            with self.assertRaises(ec.WbError):    # nothing of its own to close: the error stands
+                ec.wb("close_session", {}, session="nobody")
+        self.assertEqual([t["id"] for t in tabs], ["LENT", "OTHER"])
+
+
 class ConnectTimeoutTest(unittest.TestCase):
+    def test_a_driver_that_dies_while_starting_is_a_wberror(self):
+        cm = mock.Mock()
+        cm.start.side_effect = AttributeError("no attribute '_playwright'")   # what playwright raises then
+        old = (ec._tls.pw, ec._tls.browser)
+        ec._tls.pw, ec._tls.browser = None, None
+        try:
+            with mock.patch.object(ec, "launch"), mock.patch.object(ec, "_sync_playwright", lambda: lambda: cm):
+                with self.assertRaisesRegex(ec.WbError, "did not start"):
+                    ec._connect()
+        finally:
+            ec._tls.pw, ec._tls.browser = old
+
     def test_timeout_names_the_open_tabs(self):
         class TimeoutError(Exception):    # playwright's TimeoutError is matched by name
             pass
@@ -1157,11 +1208,20 @@ class ConnectTimeoutTest(unittest.TestCase):
         ec._tls.pw, ec._tls.browser = pw, None
         try:
             with mock.patch.object(ec, "launch"), \
-                    mock.patch.object(ec, "open_tabs", return_value=[("ABC", "http://x.test/confirm")]):
+                    mock.patch.object(ec, "_load", return_value={"job": {"tabs": ["ABC"], "borrowed": []},
+                                                                 "b": {"tabs": ["DEF"], "borrowed": ["DEF"]}}), \
+                    mock.patch.object(ec.tabprobe, "unresponsive", return_value=[
+                        {"id": "ABC", "type": "page", "url": "http://x.test/confirm?token=SECRET", "ws": "ws://x"},
+                        {"id": "DEF", "type": "page", "url": "http://y.test/", "ws": "ws://y"},
+                        {"id": "W", "type": "worker", "url": "", "ws": "ws://z"}]):
                 with self.assertRaises(ec.WbError) as cm:
                     ec._connect()
             self.assertIn("dialog", str(cm.exception))
-            self.assertIn("ABC http://x.test/confirm", str(cm.exception))
+            self.assertIn("ABC http://x.test/confirm (opened by session 'job'", str(cm.exception))
+            self.assertIn("DEF http://y.test/ (not opened by a known session", str(cm.exception))
+            self.assertIn("worker W (no address)", str(cm.exception))
+            self.assertNotIn("SECRET", str(cm.exception))
+            self.assertIsNone(ec._tls.pw)          # a driver whose connect failed is not used again
             self.assertEqual(pw.chromium.connect_over_cdp.call_args.kwargs["timeout"], ec.CONNECT_TIMEOUT_MS)
         finally:
             ec._tls.pw, ec._tls.browser = old

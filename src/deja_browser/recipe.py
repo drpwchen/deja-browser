@@ -52,6 +52,13 @@ def _host(url):
     return urllib.parse.urlsplit(url).hostname or ""
 
 
+def _check_open(session, *urls):
+    """Raise browser.Sealed when one of the addresses or the session's tab is shut because bw-fill filled in a page."""
+    for u in urls:
+        browser._check_url(u)
+    browser.check_session(session)
+
+
 def _check_host(url):
     try:
         guard.check_host(url)
@@ -180,7 +187,42 @@ def _parse_body(raw, enc=""):
 
 # ---------- challenge / login gates ----------
 
+# Whether a person could see the element, now or by scrolling. Sites keep widgets in the page that ask nothing of
+# anybody: a reCAPTCHA badge with visibility: hidden (Patreon's login page), a closed challenge parked at -9999px.
+# In doubt the answer is yes: a challenge called hidden is worse than a hidden widget called a challenge.
+_JS_SHOWN = r"""e => {
+  const r = e.getBoundingClientRect();
+  if (r.width < 30 || r.height < 30) return false;
+  // display, visibility and opacity 0, its own or an ancestor's, also across shadow roots
+  if (e.checkVisibility && !e.checkVisibility({visibilityProperty: true, opacityProperty: true})) return false;
+  // out of reach: add up what every scrolling ancestor is scrolled by; what is still left of or above the start
+  // can't be scrolled to. Below or to the right counts as reachable, except for a fixed element, which does not scroll.
+  let left = r.left, top = r.top, fixed = false, rtl = false, flow = true, sx = false, sy = false;
+  for (let n = e; n; n = n.assignedSlot || n.parentElement || n.getRootNode().host) {
+    const s = getComputedStyle(n);
+    // a fixed element inside a transformed one (and the like) scrolls with it after all
+    if (fixed && ([s.transform, s.translate, s.scale, s.rotate, s.filter, s.backdropFilter, s.perspective].some(v => v && v !== 'none')
+        || /transform|filter|perspective/.test(s.willChange) || /paint|layout|strict|content/.test(s.contain))) fixed = false;
+    rtl = rtl || s.direction === 'rtl';
+    if (n !== e) {
+      if (!fixed) {
+        left += n.scrollLeft; top += n.scrollTop;
+        sx = sx || (s.overflowX !== 'visible' && n.scrollWidth > n.clientWidth);
+        sy = sy || (s.overflowY !== 'visible' && n.scrollHeight > n.clientHeight);
+      }
+      // squeezed to nothing by an ancestor that clips; an absolute or fixed element may escape the clipping
+      if (flow && ((s.overflowX !== 'visible' && n.clientWidth < 1) || (s.overflowY !== 'visible' && n.clientHeight < 1))
+          && !['inline', 'contents'].includes(s.display) && n !== document.body && n !== document.documentElement) return false;
+    }
+    if (s.position === 'fixed') fixed = true;
+    if (s.position === 'fixed' || s.position === 'absolute') flow = false;
+  }
+  if (top + r.height <= 0 || (left + r.width <= 0 && !rtl)) return false;
+  return !fixed || ((sx || left < innerWidth) && (sy || top < innerHeight));
+}"""
+
 _JS_CHALLENGE = r"""() => {
+  const shown = """ + _JS_SHOWN + r""";
   const t = (document.title || '').toLowerCase();
   // interstitial pages only — NOT bare 'recaptcha' (Google's own demo page is titled "ReCAPTCHA 示範";
   // a widget embedded in a normal page is caught by the iframe scan below)
@@ -190,8 +232,8 @@ _JS_CHALLENGE = r"""() => {
   // an embedded widget that already holds its token is solved, even though its iframe stays visible
   const tok = n => { const e = document.querySelector(`[name="${n}"]`); return !!(e && e.value); };
   for (const f of document.querySelectorAll('iframe')) {
-    const s = f.src || '', r = f.getBoundingClientRect();
-    if (r.width < 30 || r.height < 30) continue;          // invisible v3 / badge iframes don't block
+    const s = f.src || '';
+    if (!/recaptcha|hcaptcha|cloudflare/.test(s) || !shown(f)) continue;     // hidden badges and parked frames don't block
     if (s.includes('recaptcha/api2/bframe') || s.includes('recaptcha/enterprise/bframe')) return 'recaptcha-images';
     if ((s.includes('recaptcha/api2/anchor') || s.includes('recaptcha/enterprise/anchor'))
         && !tok('g-recaptcha-response')) return 'recaptcha';
@@ -218,7 +260,7 @@ def _widget_frames(page):
                     box = fr.frame_element().bounding_box()
                 except Exception:
                     box = None
-                if _on_screen(box):
+                if _on_screen(box) and _shown(fr):
                     out.append((kind, tok, fr, box))
     return out
 
@@ -228,6 +270,18 @@ def _on_screen(box):
     A widget counts only if it is big enough and at least partly inside the page."""
     return bool(box and box["width"] >= 30 and box["height"] >= 30
                 and box["x"] + box["width"] > 0 and box["y"] + box["height"] > 0)
+
+
+def _shown(frame):
+    """_JS_SHOWN for a frame and every frame around it. A frame that can't be asked counts as shown."""
+    while frame.parent_frame:
+        try:
+            if frame.frame_element().evaluate(_JS_SHOWN) is False:
+                return False
+        except Exception:
+            pass
+        frame = frame.parent_frame
+    return True
 
 
 def _token(page, name):
@@ -256,7 +310,11 @@ def _wait_clear(page, seconds):
     while time.time() < end:
         page.wait_for_timeout(1000)
         if not challenge(page):
-            return True
+            # Cloudflare's full-page check reloads after the click: the page is blank for a moment and then
+            # may ask again (nopecha demo, 2026-12-30, was reported as cleared). Look twice.
+            page.wait_for_timeout(1500)
+            if not challenge(page):
+                return True
     return False
 
 
@@ -446,11 +504,21 @@ def challenge_gate(page, human_wait=300):
         page.bring_to_front()
     except Exception:
         pass
+    browser._check_open(page)
     ntfy("Agent browser: challenge not solved automatically",
          f"{_host(page.url)}: {kind} (audio: {audio or 'n/a'}). Please finish it in the agent browser tab "
          f"\"{page.title()[:40]}\"; waiting {human_wait // 60} min.")
     ok = _wait_clear(page, human_wait)
     return {"challenge": kind, "cleared": ok, "how": "human" if ok else "timeout", "audio": audio, **extra}
+
+
+def _fill_secret(page, selector, value):
+    try:
+        page.fill(selector, value, timeout=10000)
+        return
+    except Exception as ex:
+        kind = type(ex).__name__        # the message's call log can quote the value being typed
+    raise RecipeError(f"login: could not fill {selector!r} ({kind})")
 
 
 def login_gate(page, login):
@@ -474,8 +542,8 @@ def login_gate(page, login):
         page.goto(login["url"], wait_until="domcontentloaded", timeout=45000)
     challenge_gate(page)
     _check_host(page.url)   # wherever the login page redirected to, secrets never go to a denied host
-    page.fill(login["user_selector"], _secret(login["user_secret"]), timeout=10000)
-    page.fill(login["pass_selector"], _secret(login["pass_secret"]), timeout=10000)
+    _fill_secret(page, login["user_selector"], _secret(login["user_secret"]))
+    _fill_secret(page, login["pass_selector"], _secret(login["pass_secret"]))
     page.locator(login["submit_selector"]).first.click(timeout=10000)
     page.wait_for_timeout(4000)
     g = challenge_gate(page)
@@ -720,6 +788,21 @@ def _ladder(recipe, start=None):
     return ([pref] if pref in have else []) + [t for t in have if t != pref]
 
 
+def _run_tier(t, recipe, args, session, addresses):
+    """One tier; its answer, or its error, may be of a page that was filled in meanwhile: then browser.Sealed instead."""
+    _check_open(session, *addresses)
+    try:
+        out = TIERS[t](recipe, args, session)
+    except Exception:
+        try:
+            _check_open(session, *addresses)
+        except browser.Sealed as ex:
+            raise ex from None
+        raise
+    _check_open(session, *addresses)
+    return out
+
+
 def run(recipe, given, tier=None, allow_write=False, session=None, check_sig=True):
     _check_host(recipe["entry_url"])
     if "{" in urllib.parse.urlsplit(recipe["entry_url"]).netloc:
@@ -733,11 +816,16 @@ def run(recipe, given, tier=None, allow_write=False, session=None, check_sig=Tru
     if recipe.get("request"):   # the API host can differ from entry_url; it gets cookies and secrets
         _check_host(_render(recipe["request"].get("url", ""), args, secrets_ok=False))
     session = session or f"recipe-{_host(recipe['entry_url'])}"
+    addresses = [recipe["entry_url"]]
+    if recipe.get("request"):
+        addresses.append(_render(recipe["request"].get("url", ""), args, secrets_ok=False))
     want = (recipe.get("expect") or {}).get("signature")
     tried = []
     for t in _ladder(recipe, tier):
         try:
-            status, data = TIERS[t](recipe, args, session)
+            status, data = _run_tier(t, recipe, args, session, addresses)
+        except browser.Sealed:
+            raise
         except StepFailed as ex:                 # the site no longer matches the recorded flow
             tried.append({"tier": t, "step": ex.step, "action": ex.action, "stale": True,
                           "error": str(ex).splitlines()[0][:300]})
@@ -1360,12 +1448,48 @@ def cmd_list():
     return out
 
 
-def cmd_gate(url, session="recipe-gate"):
+def _gate_nodriver(url, session):
+    """gate --driver nodriver (cdpgate.py): the tab is opened by us, so close_session closes it."""
+    from . import cdpgate
+    if not cdpgate.available():
+        raise RecipeError("--driver nodriver needs nodriver (AGPL-3.0, not bundled): pip install nodriver")
+    st = browser._seals()
+    if st is not None and st.active:       # nodriver attaches outside the checks of our own actions
+        raise RecipeError("--driver nodriver does not run while a filled-in tab is open")
+    tid = browser.wb("navigate", {"url": "about:blank", "newTab": True}, session=session)["tabId"]
+    browser.disconnect()                   # no Playwright of ours attached while the page is checked
+    r = cdpgate.run(browser.ENDPOINT, tid, url, _JS_CHALLENGE)
+    page = browser._current(browser._ctx(), session)
+    browser._check_open(page)
+    _check_host(page.url)
+    if not r["ok"]:
+        raise RecipeError(f"gate: {r['error']}; the tab is open in session {session!r}")
+    left = challenge(page)
+    ok = r["cleared"] and not left
+    out = {"challenge": left, "cleared": ok, "how": ("click" if r["clicks"] else "auto") if ok else "timeout",
+           "driver": "nodriver", "url": page.url, "title": page.title(), "session": session}
+    browser._check_open(page)
+    return out
+
+
+def cmd_gate(url, session="recipe-gate", driver=None):
     _check_host(url)
+    if driver == "nodriver":
+        return _gate_nodriver(url, session)
+    if driver is not None:
+        raise RecipeError(f"gate: --driver must be nodriver, not {driver!r}")
     browser.wb("navigate", {"url": url}, session=session)
     page = browser._current(browser._ctx(), session)
-    g = challenge_gate(page)
-    return {**g, "url": page.url, "title": page.title(), "session": session}
+    out = {**challenge_gate(page), "url": page.url, "title": page.title(), "session": session}
+    browser._check_open(page)
+    return out
+
+
+# what each command does about pages bw-fill typed a document or card number into (sealed.py). One that is not listed does not run
+# while such a page is open.
+ON_FILLED = {"list": "files only", "show": "files only", "draft": "files only", "save": "files only",
+             "run": "run()", "verify": "run()", "gate": "wb()", "learn": "nothing is recorded of them", "recording": "nothing is recorded of them",
+             "bw-login": "wb()", "bw-save": "session_page()", "bw-rotate": "session_page()", "bw-fill": "session_page()", "bw-type": "session_page()"}
 
 
 def main(argv=None):
@@ -1383,6 +1507,10 @@ def main(argv=None):
         print(text)
         return rc if argv else 2
     cmd, rest = argv[0], argv[1:]
+    st = browser._seals()
+    if cmd in clihelp.RECIPE_COMMANDS and cmd not in ON_FILLED and st is not None and st.active:
+        print(json.dumps({"ok": False, "error": f"{cmd}: does not say how it deals with a filled-in tab (recipe.ON_FILLED)"}))
+        return 1
     js = lambda i: json.loads(rest[i]) if len(rest) > i else {}  # noqa: E731
     try:
         if cmd == "list":
@@ -1410,8 +1538,30 @@ def main(argv=None):
             out = cmd_verify(rest[0], js(1))
         elif cmd == "save":
             out = cmd_save(rest[0])
+        elif cmd == "bw-login":
+            from . import bitwarden
+            out = bitwarden.cmd_login(rest)
+        elif cmd == "bw-save":
+            from . import bitwarden
+            out = bitwarden.cmd_save(rest)
+        elif cmd == "bw-rotate":
+            from . import bw_rotate
+            out = bw_rotate.cmd_rotate(rest)
+        elif cmd == "bw-type":
+            from . import bw_type
+            out = bw_type.cmd_type(rest)
+        elif cmd == "bw-fill":
+            from . import bw_fill
+            out = bw_fill.cmd_fill(rest)
         elif cmd == "gate":
-            out = cmd_gate(rest[0])
+            driver = None
+            if "--driver" in rest:
+                i = rest.index("--driver")
+                driver = rest[i + 1] if len(rest) > i + 1 else ""
+                del rest[i:i + 2]
+            if len(rest) != 1:
+                raise RecipeError("usage: deja-browser gate <url> [--driver nodriver]")
+            out = cmd_gate(rest[0], driver=driver)
         else:
             print(f"deja-browser: unknown command {cmd!r}", clihelp.recipe_help()[0], sep="\n\n")
             return 2
